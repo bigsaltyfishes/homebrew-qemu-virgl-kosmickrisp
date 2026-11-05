@@ -5,7 +5,7 @@ class Qemu < Formula
 
   version "1.0.29"
   url "https://github.com/startergo/homebrew-qemu-virgl-kosmickrisp/archive/refs/tags/v1.0.29.tar.gz"
-  sha256 "288c4788513066072e650f83cd28c79e4929f940a7e54b3ed483610810b127cc"
+  sha256 "f5ebeaf2962863b437e6f1feec7e376fc9715dfcf954813b72a3a615b81f88b8"
   head "https://gitlab.com/qemu-project/qemu.git", branch: "master"
 
   bottle do

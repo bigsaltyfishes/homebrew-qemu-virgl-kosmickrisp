@@ -3,15 +3,16 @@ class Qemu < Formula
   homepage "https://www.qemu.org/"
   license "GPL-2.0-or-later"
 
-  version "1.0.30"
-  url "https://github.com/startergo/homebrew-qemu-virgl-kosmickrisp/archive/refs/tags/v1.0.30.tar.gz"
-  sha256 "e8c2dfb02d10f73302c3b1339cf3ac608ee225c45caa19b0652a0c09f0242cd9"
+  version "1.0.31"
+  url "https://github.com/bigsaltyfishes/homebrew-qemu-virgl-kosmickrisp/archive/fe6adb95ee0e403e834ccdc0d382be0c1dbd556b.tar.gz"
+  sha256 "92cc07edb9f11e5f84bf8037f938cd3f80e37a15bcf4b4aabe979d8fef3ff277"
   head "https://gitlab.com/qemu-project/qemu.git", branch: "master"
 
   bottle do
-    root_url "https://github.com/startergo/homebrew-qemu-virgl-kosmickrisp/releases/download/v1.0.30"
-    sha256 arm64_tahoe: "0618d911d8bdbe1c04693643e5c87f3e0e067ec08c9e6ed7760f735e07bafd72"
+    root_url "https://github.com/bigsaltyfishes/homebrew-qemu-virgl-kosmickrisp/releases/download/v1.0.31"
+    sha256 arm64_tahoe: "38d32f3655917510ffd2ef2aa1128c1df7dbb21303e91b759a7b7a3dfddd4b39"
   end
+
 
   # Dependencies for GPU acceleration
   depends_on "startergo/virglrenderer/virglrenderer"

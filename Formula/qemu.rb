@@ -31,6 +31,7 @@ class Qemu < Formula
   depends_on "jpeg-turbo"
   depends_on "libpng"
   depends_on "libssh"
+  depends_on "libslirp"
   depends_on "libusb"
   depends_on "lzo"
   depends_on "ncurses"
@@ -137,6 +138,7 @@ class Qemu < Formula
       --enable-virglrenderer
       --enable-opengl
       --enable-cocoa
+      --enable-slirp
       --disable-gtk
       --disable-guest-agent
       --disable-guest-agent-msi

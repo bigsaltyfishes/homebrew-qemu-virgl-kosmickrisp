@@ -1,474 +1,256 @@
 name: Build Bottles
 
-concurrency:
-  group: bottle-build
-  cancel-in-progress: false
-
 on:
-  schedule:
-    # Run every Sunday at midnight UTC
-    - cron: "0 3 * * 0"
   push:
     branches: [master]
   pull_request:
     branches: [master]
+  schedule:
+    - cron: '0 3 * * 0'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to tag (e.g., 1.0.0 or 2025.12.27)'
+        description: 'Tap version (e.g. 1.0.31); blank = next patch version'
         required: false
+        type: string
         default: ''
       release:
-        description: 'Create GitHub release?'
+        description: 'Publish a GitHub Release and update Formula/qemu.rb?'
         required: false
-        default: true
         type: boolean
+        default: true
 
 permissions:
-  contents: write
-  actions: read
+  contents: read
+
+concurrency:
+  group: bottle-${{ github.event_name == 'pull_request' && github.ref || github.repository }}
+  cancel-in-progress: false
 
 jobs:
-  determine-version:
-    runs-on: ubuntu-latest
+  build:
+    runs-on: macos-26
+    timeout-minutes: 180
     outputs:
-      version: ${{ steps.version.outputs.version }}
-      qemu_commit: ${{ steps.qemu_commit.outputs.commit }}
-      create_release: ${{ steps.version.outputs.create_release }}
-    steps:
-      - name: Checkout tap
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - id: qemu_commit
-        run: |
-          # Get latest QEMU commit hash from upstream GitLab
-          COMMIT=$(git ls-remote https://gitlab.com/qemu-project/qemu.git HEAD | awk '{ print $1 }')
-          SHORT_COMMIT=${COMMIT:0:8}
-          echo "commit=$COMMIT" >> $GITHUB_OUTPUT
-          echo "qemu commit: $SHORT_COMMIT"
-
-      - id: version
-        run: |
-          VERSION="${{ github.event.inputs.version }}"
-
-          # If no version specified, use git describe to determine next version
-          if [ -z "$VERSION" ]; then
-            # Get git describe output (e.g., v1.0.5-2-gf20b3d8)
-            DESCRIBE=$(git describe --tags 2>/dev/null || echo "v1.0.0")
-
-            # Check if we're ahead of a tag (contains dash)
-            if [[ "$DESCRIBE" =~ "-" ]]; then
-              # Extract current version from describe (first part before dash)
-              CURRENT=$(echo "$DESCRIBE" | cut -d- -f1 | sed 's/^v//')
-              COMMITS_AHEAD=$(echo "$DESCRIBE" | cut -d- -f2)
-              echo "Current tag: v$CURRENT, $COMMITS_AHEAD commits ahead"
-              # Increment patch version
-              VERSION=$(echo "$CURRENT" | awk -F. '{print $1"."$2"."$3+1}')
-            else
-              # Exactly on a tag, increment it
-              CURRENT=${DESCRIBE#v}
-              VERSION=$(echo "$CURRENT" | awk -F. '{print $1"."$2"."$3+1}')
-              echo "On tag v$CURRENT, incrementing to v$VERSION"
-            fi
-          fi
-
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "Building version: $VERSION"
-
-          # Create release for scheduled runs and workflow_dispatch with release=true
-          # Push events do NOT create releases (only update source tarball)
-          if [ "${{ github.event.inputs.release }}" = "true" ] || [ "${{ github.event_name }}" = "schedule" ]; then
-            echo "create_release=true" >> $GITHUB_OUTPUT
-            echo "DEBUG: create_release=true"
-          else
-            echo "create_release=false" >> $GITHUB_OUTPUT
-            echo "DEBUG: create_release=false"
-          fi
-          # Verify the output was set
-          echo "DEBUG: Final create_release value check"
-
-  update-source-tarball:
-    needs: determine-version
-    runs-on: ubuntu-latest
-    # Only run on push events (when create_release=false)
-    # Also skip when we're building bottles (create_release=true)
-    # Skip if the HEAD commit is from this job (to prevent infinite loop)
-    if: github.event_name == 'push' && needs.determine-version.outputs.create_release == 'false'
-    steps:
-      - name: Checkout tap
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Wait for in-flight bottle builds to finish
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # Never move tags or rewrite the formula while a bottle build
-          # is running -- its pushes would conflict and the tag/tarball
-          # would get out of step with the formula.
-          while :; do
-            OTHERS=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow bottle.yml \
-              --status in_progress --json databaseId \
-              --jq ".[] | select(.databaseId != $GITHUB_RUN_ID) | .databaseId")
-            if [ -z "$OTHERS" ]; then
-              echo "No other Build Bottles runs in progress."
-              break
-            fi
-            echo "Build in progress (run $OTHERS), waiting 60s..."
-            sleep 60
-          done
-
-      - name: Check if we should run
-        id: check
-        run: |
-          # Skip if HEAD commit is from update-source-tarball job (prevents infinite loop)
-          if git log -1 --pretty=%B | grep -q "source tarball sha256 to"; then
-            echo "Skipping: HEAD commit is from update-source-tarball job"
-            echo "should_run=false" >> $GITHUB_OUTPUT
-          else
-            # Also skip if HEAD commit is from publish-bottles job (tag will be updated after release)
-            if git log -1 --pretty=%B | grep -q "Update to v.* with bottles"; then
-              echo "Skipping: HEAD commit is from publish-bottles job, tag was just updated"
-              echo "should_run=false" >> $GITHUB_OUTPUT
-            else
-              echo "should_run=true" >> $GITHUB_OUTPUT
-            fi
-          fi
-
-      - name: Set up Git
-        if: steps.check.outputs.should_run == 'true'
-        uses: Homebrew/actions/git-user-config@main
-        with:
-          username: "startergo"
-
-      - name: Update tag and calculate new sha256
-        if: steps.check.outputs.should_run == 'true'
-        run: |
-          # Extract version from formula URL (not the calculated next version)
-          VERSION=$(grep 'url.*archive/refs/tags/v' Formula/qemu.rb 2>/dev/null | sed -E 's/.*v([0-9.]+)\.tar\.gz.*/\1/')
-
-          # Force update the existing tag to point to current HEAD
-          # This updates the tarball at refs/tags/v$VERSION to contain latest code
-          git tag -f "v$VERSION" HEAD
-          git push -f origin "v$VERSION"
-          echo "Updated tag v$VERSION to point to commit $(git rev-parse HEAD)"
-
-          # Wait a moment for GitHub to update the tarball
-          sleep 5
-
-          # Download the updated tarball and calculate its sha256
-          TARBALL_URL="https://github.com/startergo/homebrew-qemu-virgl-kosmickrisp/archive/refs/tags/v${VERSION}.tar.gz"
-          echo "Downloading tarball from: $TARBALL_URL"
-          curl -L -o "qemu-${VERSION}.tar.gz" "$TARBALL_URL"
-
-          # Calculate sha256
-          NEW_SHA256=$(sha256sum "qemu-${VERSION}.tar.gz" | awk '{print $1}')
-          echo "New sha256: $NEW_SHA256"
-
-          # Update formula with new sha256
-          awk -v new_sha256="$NEW_SHA256" '
-            /^  sha256/ && !in_bottle {
-              print "  sha256 \"" new_sha256 "\""
-              next
-            }
-            /^  bottle do/ { in_bottle=1 }
-            /^  end/ && in_bottle { in_bottle=0 }
-            { print }
-          ' Formula/qemu.rb > Formula/qemu.rb.tmp
-          mv Formula/qemu.rb.tmp Formula/qemu.rb
-
-          # Show the updated formula for verification
-          echo "=== Updated formula ==="
-          head -15 Formula/qemu.rb
-
-          # Commit and push formula
-          git add Formula/qemu.rb
-          git commit -m "Update $VERSION source tarball sha256 to $NEW_SHA256"
-          git push origin master
-
-  build-and-publish-bottles:
-    needs: [determine-version, update-source-tarball]
-    runs-on: macos-latest
-    # Only run when create_release=true (workflow_dispatch or schedule)
-    # always() ensures this runs even if update-source-tarball was skipped
-    if: always() && needs.determine-version.outputs.create_release == 'true' && (needs.update-source-tarball.result == 'success' || needs.update-source-tarball.result == 'skipped')
+      version: ${{ steps.prepare.outputs.version }}
+      source_sha: ${{ steps.prepare.outputs.source_sha }}
     env:
-      VERSION: ${{ needs.determine-version.outputs.version }}
-      QEMU_COMMIT: ${{ needs.determine-version.outputs.qemu_commit }}
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      HOMEBREW_NO_ENV_HINTS: '1'
+      SOURCE_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+      REQUESTED_VERSION: ${{ inputs.version || '' }}
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Check out the exact source revision
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Set up Homebrew
         uses: Homebrew/actions/setup-homebrew@main
 
-      - name: Set up Git
-        uses: Homebrew/actions/git-user-config@main
-        with:
-          username: "startergo"
-
-      - name: Check upstream scheduled workflows completed (scheduled run only)
-        if: github.event_name == 'schedule'
+      - name: Prepare fork-specific Formula metadata
+        id: prepare
         run: |
-          echo "Checking that angle, libepoxy, and virglrenderer scheduled workflows completed successfully..."
+          set -euo pipefail
+          SOURCE_SHA=$(git rev-parse HEAD)
+          export SOURCE_SHA
+          export SOURCE_URL="https://github.com/${SOURCE_REPO}/archive/${SOURCE_SHA}.tar.gz"
+          archive=$(mktemp)
+          curl --fail --location --retry 3 --output "$archive" "$SOURCE_URL"
+          export SOURCE_SHA256=$(shasum -a 256 "$archive" | awk '{print $1}')
+          rm -f "$archive"
 
-          TODAY=$(date -u +%Y-%m-%d)
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
 
-          # Check if angle's scheduled workflow ran successfully today
-          ANGLE_RUN=$(gh run list --repo startergo/homebrew-angle --workflow "Build Bottles" --event=schedule --limit 5 --json databaseId,conclusion,createdAt --jq ".[] | select(.conclusion == \"success\") | select(.createdAt | startswith(\"$TODAY\")) | .databaseId" | head -1)
+          path = Path('Formula/qemu.rb')
+          text = path.read_text()
+          current = re.search(r'^  version "(\d+\.\d+\.\d+)"$', text, re.M)
+          if not current:
+              raise SystemExit('Expected an explicit x.y.z version in Formula/qemu.rb')
+          old = tuple(map(int, current.group(1).split('.')))
+          version = os.environ['REQUESTED_VERSION'].strip() or f'{old[0]}.{old[1]}.{old[2]+1}'
+          if not re.fullmatch(r'\d+\.\d+\.\d+', version) or tuple(map(int, version.split('.'))) <= old:
+              raise SystemExit('Version must be x.y.z and greater than the current Formula version')
 
-          if [ -z "$ANGLE_RUN" ]; then
-            echo "ERROR: angle scheduled workflow did not complete successfully today. Aborting."
-            exit 1
+          # Discard inherited bottles and revision; this is a new package version.
+          text = re.sub(r'^  bottle do\n.*?^  end\n', '', text, flags=re.M | re.S)
+          text = re.sub(r'^  revision \d+\n', '', text, flags=re.M)
+          for pattern, value in [
+              (r'^  version "[^"\n]+"$', f'  version "{version}"'),
+              (r'^  url "[^"\n]+"$', f'  url "{os.environ["SOURCE_URL"]}"'),
+              (r'^  sha256 "[0-9a-fA-F]{64}"$', f'  sha256 "{os.environ["SOURCE_SHA256"]}"'),
+          ]:
+              text, n = re.subn(pattern, lambda _: value, text, flags=re.M)
+              if n != 1:
+                  raise SystemExit(f'Expected exactly one match for {pattern}; got {n}')
+          path.write_text(text)
+
+          tap = os.environ['GITHUB_REPOSITORY'].replace('/homebrew-', '/', 1).lower()
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+              out.write(f'version={version}\nsource_sha={os.environ["SOURCE_SHA"]}\n')
+          with open(os.environ['GITHUB_ENV'], 'a') as out:
+              out.write(f'TAP={tap}\nFORMULA={tap}/qemu\nVERSION={version}\n')
+          PY
+          ruby -c Formula/qemu.rb
+
+      - name: Trust and install the required taps
+        run: |
+          set -euo pipefail
+          deps=(startergo/gn startergo/angle startergo/libepoxy startergo/virglrenderer)
+          brew trust "$TAP" "${deps[@]}"
+          for dep in "${deps[@]}"; do
+            brew tap "$dep"
+          done
+          brew tap "$TAP"
+          tap_dir=$(brew --repository "$TAP")
+          # Use the checked-out revision rather than the default branch of the tap.
+          # setup-homebrew can already have linked the current checkout as a tap.
+          if [[ ! "$tap_dir/Formula/qemu.rb" -ef "$GITHUB_WORKSPACE/Formula/qemu.rb" ]]; then
+            git -C "$tap_dir" fetch --no-tags "$GITHUB_WORKSPACE" HEAD
+            git -C "$tap_dir" checkout --detach FETCH_HEAD
+            cp Formula/qemu.rb "$tap_dir/Formula/qemu.rb"
           fi
-          echo "✓ angle scheduled workflow completed today (run #$ANGLE_RUN)"
+          test -d "$tap_dir/patches"
+          echo "TAP_DIR=$tap_dir" >> "$GITHUB_ENV"
+          brew --version
+          uname -m
+          sw_vers
 
-          # Check if libepoxy's scheduled workflow ran successfully today
-          LIBEPOXY_RUN=$(gh run list --repo startergo/homebrew-libepoxy --workflow "Build Bottles" --event=schedule --limit 5 --json databaseId,conclusion,createdAt --jq ".[] | select(.conclusion == \"success\") | select(.createdAt | startswith(\"$TODAY\")) | .databaseId" | head -1)
-
-          if [ -z "$LIBEPOXY_RUN" ]; then
-            echo "ERROR: libepoxy scheduled workflow did not complete successfully today. Aborting."
-            exit 1
+      - name: Build QEMU from source
+        run: |
+          set -euo pipefail
+          if [[ -n "$(brew list --versions qemu)" ]]; then
+            brew uninstall --force --ignore-dependencies qemu
           fi
-          echo "✓ libepoxy scheduled workflow completed today (run #$LIBEPOXY_RUN)"
+          brew install --build-bottle --verbose "$FORMULA"
 
-          # Check if virglrenderer's scheduled workflow ran successfully today
-          VIRGL_RUN=$(gh run list --repo startergo/homebrew-virglrenderer --workflow "Build Bottles" --event=schedule --limit 5 --json databaseId,conclusion,createdAt --jq ".[] | select(.conclusion == \"success\") | select(.createdAt | startswith(\"$TODAY\")) | .databaseId" | head -1)
+      - name: Smoke-test SLIRP, x86_64, VirGL and Venus
+        run: |
+          set -euo pipefail
+          brew test "$FORMULA"
+          prefix=$(brew --prefix "$FORMULA")
+          for arch in aarch64 x86_64 i386; do
+            "$prefix/bin/qemu-system-$arch" --version
+          done
+          qemu="$prefix/bin/qemu-system-x86_64"
+          netdevs=$("$qemu" -netdev help 2>&1)
+          printf '%s\n' "$netdevs"
+          grep -Eq '(^|[[:space:],])user([[:space:],]|$)' <<< "$netdevs"
+          devices=$("$qemu" -device help 2>&1)
+          grep -E 'virtio-(gpu|vga).*gl' <<< "$devices"
+          properties=$("$qemu" -device virtio-gpu-gl-pci,help 2>&1)
+          printf '%s\n' "$properties"
+          for property in venus blob hostmem; do
+            grep -Eq "(^|[[:space:].])${property}([[:space:]=]|$)" <<< "$properties"
+          done
+          # These are feature discovery tests, not a real GPU/guest workload.
 
-          if [ -z "$VIRGL_RUN" ]; then
-            echo "ERROR: virglrenderer scheduled workflow did not complete successfully today. Aborting."
-            exit 1
-          fi
-          echo "✓ virglrenderer scheduled workflow completed today (run #$VIRGL_RUN)"
+      - name: Generate bottle and update Formula
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cd "$GITHUB_WORKSPACE/dist"
+          brew bottle --json --root-url="https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}" "$FORMULA"
+          shopt -s nullglob
+          jsons=(*.json)
+          [[ ${#jsons[@]} -eq 1 ]]
+          brew bottle --merge --write --no-commit --no-all-checks "${jsons[0]}"
+          cp "$TAP_DIR/Formula/qemu.rb" qemu.rb
+          ruby -c qemu.rb
 
-          echo "✓ All upstream scheduled workflows verified"
+          # Homebrew's local filename uses '--'; GitHub release assets use the
+          # URL filename from bottle JSON (usually a single '-').
+          python3 - "${jsons[0]}" <<'PY'
+          import hashlib, json, sys
+          from pathlib import Path
+          from urllib.parse import unquote
 
-      - name: Checkout tap
-        uses: actions/checkout@v4
+          data = json.loads(Path(sys.argv[1]).read_text())
+          entry, = data.values()
+          tag, = entry['bottle']['tags'].values()
+          source = Path(tag['local_filename'])
+          target = Path(unquote(tag['filename']))
+          assert source.name == str(source) and target.name == str(target)
+          with source.open('rb') as f:
+              checksum = hashlib.file_digest(f, 'sha256').hexdigest()
+          assert checksum == tag['sha256'], 'Bottle checksum mismatch'
+          if source != target:
+              source.rename(target)
+          formula = Path('qemu.rb').read_text()
+          assert checksum in formula, 'Bottle checksum missing from merged formula'
+          assert entry['bottle']['root_url'] in formula, 'Bottle URL missing from merged formula'
+          print(f'Bottle asset: {target}')
+          PY
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
         with:
+          name: qemu-bottle-macos-arm64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: build
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      (github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.release))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.build.outputs.version }}
+      SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.source_sha }}
           fetch-depth: 0
 
-      - name: Show formula state before update
+      - uses: actions/download-artifact@v4
+        with:
+          name: qemu-bottle-macos-arm64
+          path: dist
+
+      - name: Publish release and update master
+        shell: bash
         run: |
-          echo "=== Formula before ==="
-          head -20 Formula/qemu.rb
-
-      - name: Update formula to new version (uncommitted)
-        run: |
-          VERSION="${{ needs.determine-version.outputs.version }}"
-          COMMIT=$(git rev-parse HEAD)
-          echo "=== Updating formula: version $VERSION, url to commit $COMMIT ==="
-
-          # Add version line and update URL to point to current commit
-          # This ensures version and URL are in sync for correct bottle filename
-          awk -v new_version="$VERSION" -v commit="$COMMIT" '
-            BEGIN { inserted = 0 }
-            /^  url "https:\/\/github.com\/startergo\/homebrew-qemu-virgl-kosmickrisp\/archive\/refs\/tags\// {
-              if (!inserted) {
-                print "  version \"" new_version "\""
-                inserted = 1
-              }
-              print "  url \"https://github.com/startergo/homebrew-qemu-virgl-kosmickrisp/archive/" commit ".tar.gz\""
-              next
-            }
-            { print }
-          ' Formula/qemu.rb > Formula/qemu.rb.tmp
-          mv Formula/qemu.rb.tmp Formula/qemu.rb
-
-          echo "=== Formula updated (version $VERSION, url to commit) ==="
-          head -20 Formula/qemu.rb
-
-          # Download commit tarball and calculate its sha256
-          # This is needed because the commit tarball has different content than the tag tarball
-          TARBALL_URL="https://github.com/startergo/homebrew-qemu-virgl-kosmickrisp/archive/${COMMIT}.tar.gz"
-          echo "=== Downloading commit tarball to calculate sha256 ==="
-          echo "URL: $TARBALL_URL"
-          curl -L -o "commit.tar.gz" "$TARBALL_URL"
-          COMMIT_SHA256=$(shasum -a 256 commit.tar.gz | awk '{print $1}')
-          echo "Commit tarball sha256: $COMMIT_SHA256"
-
-          # Update formula with the commit tarball's sha256
-          awk -v new_sha256="$COMMIT_SHA256" '
-            BEGIN { in_bottle=0 }
-            /^  sha256/ && !in_bottle {
-              print "  sha256 \"" new_sha256 "\""
-              next
-            }
-            /^  bottle do/ { in_bottle=1 }
-            /^  end/ && in_bottle { in_bottle=0 }
-            { print }
-          ' Formula/qemu.rb > Formula/qemu.rb.tmp
-          mv Formula/qemu.rb.tmp Formula/qemu.rb
-
-          echo "=== Formula with updated sha256 ==="
-          head -20 Formula/qemu.rb
-
-          # Save COMMIT_SHA256 for the Build bottle step
-          echo "$COMMIT_SHA256" > commit_sha256.txt
-
-      - name: Build bottle
-        run: |
-          set -x
-          TAP_DIR="$(brew --repository)/Library/Taps/startergo/homebrew-qemu-virgl-kosmickrisp"
-          mkdir -p "$TAP_DIR/Formula"
-
-          CURRENT_DIR="$(pwd)"
-          if [ -L "$TAP_DIR" ] && [ "$(readlink -f "$TAP_DIR")" = "$(readlink -f "$CURRENT_DIR")" ]; then
-            echo "Tap is symlinked to current directory, skipping copy"
-          else
-            # Copy the formula to the tap
-            echo "Copying formula to tap..."
-            cp Formula/qemu.rb "$TAP_DIR/Formula/"
-
-            # Copy patches directory to tap (needed by formula install block)
-            if [ -d "patches" ]; then
-              echo "Copying patches directory to tap..."
-              cp -r patches "$TAP_DIR/"
-              echo "Copied patches directory to tap"
-              ls -la patches/
-              ls -la "$TAP_DIR/patches/"
-            fi
+          set -euo pipefail
+          tag="v$VERSION"
+          git fetch origin master --tags
+          if [[ "$(git rev-parse origin/master)" != "$SOURCE_SHA" ]]; then
+            echo 'master changed during the build; rerun against the new HEAD.' >&2
+            exit 1
           fi
-
-          export HOMEBREW_NO_INSTALL_FROM_API=1
-          brew uninstall qemu --force 2>/dev/null || true
-
-          # Tap and trust dependent taps explicitly (required since
-          # Homebrew stopped auto-tapping/auto-trusting taps referenced
-          # by dependencies)
-          brew tap startergo/gn
-          brew tap startergo/angle
-          brew tap startergo/libepoxy
-          brew tap startergo/virglrenderer
-          brew trust startergo/gn startergo/angle startergo/libepoxy startergo/virglrenderer
-
-          # Build bottle (dependencies auto-install via formula depends_on)
-          brew install --build-bottle startergo/qemu-virgl-kosmickrisp/qemu
-          brew link --overwrite qemu || true
-
-          # Create bottle
-          brew bottle --json --root-url="https://github.com/startergo/homebrew-qemu-virgl-kosmickrisp/releases/download/v${VERSION}" --force-core-tap "$TAP_DIR/Formula/qemu.rb"
-
-          # Save formula before merge
-          cp Formula/qemu.rb Formula/qemu.rb.before-merge
-
-          # Merge JSON into formula
-          brew bottle --merge --write *.json
-
-          # Restore explicit version if needed
-          if ! grep -q "^  version \"$VERSION\"" Formula/qemu.rb; then
-            awk -v new_version="$VERSION" '
-              /^  sha256/ && !in_bottle {
-                print "  version \"" new_version "\""
-              }
-              { print }
-            ' Formula/qemu.rb > Formula/qemu.rb.tmp
-            mv Formula/qemu.rb.tmp Formula/qemu.rb
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            echo "Tag $tag already exists; choose another version." >&2
+            exit 1
           fi
-
-      - name: Rename bottle to single-dash format
-        run: |
-          for json in *.json; do
-            SINGLE_DASH=$(jq -r '[.. | objects | select(.filename) | .filename] | join(",")' "$json" 2>/dev/null | head -1)
-            if [ -n "$SINGLE_DASH" ]; then
-              DOUBLE_DASH=$(ls qemu--*.tar.gz 2>/dev/null | head -1)
-              if [ -n "$DOUBLE_DASH" ]; then
-                mv "$DOUBLE_DASH" "$SINGLE_DASH"
-              fi
-            fi
-          done
-
-      - name: Configure git credentials
-        run: |
-          git config --global url.https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/.insteadOf https://github.com/
-
-      - name: Update formula with version and tag URL (temporary)
-        run: |
-          VERSION="${{ needs.determine-version.outputs.version }}"
-
-          echo "=== Updating formula: version $VERSION, tag URL ==="
-
-          # Update formula with version and tag URL (keep existing sha256 temporarily)
-          awk -v version="$VERSION" '
-            BEGIN { in_bottle=0; added_version=0; printed_version=0 }
-            /^  version / {
-              if (!printed_version) {
-                print "  version \"" version "\""
-                printed_version=1
-              }
-              added_version=1
-              next
-            }
-            /^  url "https:\/\/github.com\/startergo\/homebrew-qemu-virgl-kosmickrisp\/archive\// {
-              if (!added_version) {
-                print "  version \"" version "\""
-                printed_version=1
-                added_version=1
-              }
-              print "  url \"https://github.com/startergo/homebrew-qemu-virgl-kosmickrisp/archive/refs/tags/v" version ".tar.gz\""
-              next
-            }
-            { print }
-          ' Formula/qemu.rb > Formula/qemu.rb.tmp
-          mv Formula/qemu.rb.tmp Formula/qemu.rb
-
-          echo "=== Formula with tag URL (temporary) ==="
-          head -20 Formula/qemu.rb
-
-          # Rebase onto current master in case a source-tarball update
-          # landed while the bottle was building
-          git fetch origin master
-          git reset --soft "origin/master"
-
+          shopt -s nullglob
+          bottles=(dist/*.bottle*.tar.gz)
+          [[ ${#bottles[@]} -eq 1 ]]
+          test -f dist/qemu.rb
+          # Create the release on the actual source commit, not on a later
+          # metadata commit. Never force-move a tag or suppress upload errors.
+          gh release create "$tag" "${bottles[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$SOURCE_SHA" \
+            --title "qemu-virgl-kosmickrisp $tag" \
+            --notes "Built from tap commit $SOURCE_SHA using the pinned upstream QEMU source in Formula/qemu.rb. macOS 26 arm64; includes x86_64, aarch64 and i386 system emulators. SLIRP and VirGL/Venus feature discovery checks passed."
+          cp dist/qemu.rb Formula/qemu.rb
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add Formula/qemu.rb
-          git commit -m "Update to v$VERSION with bottles"
-          git push origin master
-
-      - name: Create GitHub Release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          VERSION="${{ needs.determine-version.outputs.version }}"
-
-          gh release create "v$VERSION" \
-            --title "qemu-virgl-kosmickrisp v$VERSION" \
-            --notes "Built from upstream QEMU commit: $QEMU_COMMIT
-
-          ### Bottles
-          $(ls *.tar.gz 2>/dev/null | sed 's/^/- /' || echo '')" \
-            --latest || true
-
-          for tarball in qemu-*.tar.gz; do
-            if [ -f "$tarball" ]; then
-              gh release upload "v$VERSION" "$tarball" || true
-            fi
-          done
-
-      - name: Update formula with tag tarball sha256
-        run: |
-          VERSION="${{ needs.determine-version.outputs.version }}"
-          TARBALL_URL="https://github.com/startergo/homebrew-qemu-virgl-kosmickrisp/archive/refs/tags/v${VERSION}.tar.gz"
-          echo "Downloading tag tarball to calculate sha256: $TARBALL_URL"
-          curl -L -o "tag-tarball.tar.gz" "$TARBALL_URL"
-          TAG_SHA256=$(shasum -a 256 tag-tarball.tar.gz | awk '{print $1}')
-          echo "Tag tarball sha256: $TAG_SHA256"
-
-          # Update formula with tag tarball sha256
-          awk -v new_sha256="$TAG_SHA256" '
-            BEGIN { in_bottle=0 }
-            /^  sha256/ && !in_bottle {
-              print "  sha256 \"" new_sha256 "\""
-              next
-            }
-            /^  bottle do/ { in_bottle=1 }
-            /^  end/ && in_bottle { in_bottle=0 }
-            { print }
-          ' Formula/qemu.rb > Formula/qemu.rb.tmp
-          mv Formula/qemu.rb.tmp Formula/qemu.rb
-
-          echo "=== Formula with tag sha256 ==="
-          head -20 Formula/qemu.rb
-
-          git add Formula/qemu.rb
-          git commit --amend --no-edit
-          git push -f origin master
+          git commit -m "Release $tag with macOS arm64 bottle"
+          git push origin HEAD:master

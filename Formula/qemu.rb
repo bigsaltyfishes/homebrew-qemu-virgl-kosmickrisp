@@ -3,15 +3,16 @@ class Qemu < Formula
   homepage "https://www.qemu.org/"
   license "GPL-2.0-or-later"
 
-  version "1.0.35"
-  url "https://github.com/bigsaltyfishes/homebrew-qemu-virgl-kosmickrisp/archive/30e1ae22e53f987d68d1773519d14a6e324639f4.tar.gz"
-  sha256 "7ee3153aaff7e8cf16292f3f5241e23c0d78b31ec478465baf90a35ff9acb1af"
+  version "1.0.36"
+  url "https://github.com/bigsaltyfishes/homebrew-qemu-virgl-kosmickrisp/archive/666c5279996f7adbdbca1b87fb7424c2cf0e6903.tar.gz"
+  sha256 "2568af350743ca02ee2b054e11a7d82f32a4f8fe07ae1baabe9212ffe6fbf8c9"
   head "https://gitlab.com/qemu-project/qemu.git", branch: "master"
 
   bottle do
-    root_url "https://github.com/bigsaltyfishes/homebrew-qemu-virgl-kosmickrisp/releases/download/v1.0.35"
-    sha256 arm64_tahoe: "d7af6a5d18325daa38b4cb7f70c56b6c84f5891f3590a3c974752c9b376c72ac"
+    root_url "https://github.com/bigsaltyfishes/homebrew-qemu-virgl-kosmickrisp/releases/download/v1.0.36"
+    sha256 arm64_tahoe: "cb4ce65ff31af4c8eeaab46f9f61c0293d8ffa95af90ea4aaf1d73618cbd9773"
   end
+
 
 
 
